@@ -372,7 +372,7 @@ public sealed class CredentialManagementController : ControllerBase
             if (!devices.TryGetValue(binding.DeviceId, out var deviceDto)) continue;
             var operation = await ExecuteSafelyAsync(() => _accessControl.SetCredentialActiveAsync(
                 _mapper.Map<AccessControlDevice>(deviceDto), BuildRequest(credential, credential.Resident, binding, null), input.IsActive));
-            UpdateBinding(binding, operation);
+            UpdateStatusBinding(binding, credential.CredentialType, operation);
             if (operation.Success) successCount++;
             AddAudit(deviceDto.Id, input.IsActive ? ActionTypeEnum.ActivateCredential : ActionTypeEnum.DeactivateCredential,
                 $"{credential.Resident.Name} | {(operation.Success ? "Sucesso" : "Falha")}: {operation.Message}");
@@ -382,12 +382,27 @@ public sealed class CredentialManagementController : ControllerBase
         return Ok(new CredentialOperationOut
         {
             Success = true,
-            Synced = credential.Devices.Count > 0 && successCount == credential.Devices.Count,
+            Synced = credential.Devices.Count > 0 && successCount == credential.Devices.Count && credential.Devices.All(x => x.IsSynced),
             Message = credential.Devices.Count == 0
                 ? "Status alterado na F&F Access. A credencial ainda não está vinculada a equipamentos."
                 : $"Status alterado em {successCount} de {credential.Devices.Count} equipamento(s)."
         });
     }
+
+    internal static void UpdateStatusBinding(ResidentAccessDeviceDTO binding, AccessCredentialTypeEnum type,
+        CredentialOperationResult operation)
+    {
+        // Changing validity alone cannot confirm an outstanding photo enrollment.
+        if (type == AccessCredentialTypeEnum.Face && binding.DeviceType == DeviceTypeEnum.IdFaceMax &&
+            operation.Success && !binding.IsSynced) return;
+        UpdateBinding(binding, operation);
+    }
+
+    internal static Task<string?> ResolveRestorePhotoAsync(IPrivateMediaStore media, Guid licenseId,
+        string? uploadedPhoto, string? residentPhoto, CancellationToken cancellationToken) =>
+        string.IsNullOrWhiteSpace(uploadedPhoto)
+            ? media.ResolveDataUriAsync(licenseId, residentPhoto, cancellationToken)
+            : Task.FromResult<string?>(uploadedPhoto);
 
     [HttpPost("credentials/{credentialId:guid}/restore")]
     [RequireLicensePermission(LicensePermissionEnum.ManageCredentials)]
@@ -403,15 +418,22 @@ public sealed class CredentialManagementController : ControllerBase
         if (!deviceDto.IsActive) return Conflict(new { Result = "InactiveDevice", Errors = "O equipamento esta inativo." });
 
         var binding = credential.Devices.FirstOrDefault(x => x.DeviceId == deviceDto.Id);
-        if (credential.CredentialType == AccessCredentialTypeEnum.Face && !string.IsNullOrWhiteSpace(input.ImageBase64))
+        var retryFaceMax = credential.CredentialType == AccessCredentialTypeEnum.Face &&
+            deviceDto.Type == DeviceTypeEnum.IdFaceMax && binding is not null;
+        var photo = retryFaceMax
+            ? await ResolveRestorePhotoAsync(_media, licenseId, input.ImageBase64, credential.Resident.ImgUrl, HttpContext.RequestAborted)
+            : input.ImageBase64;
+        if (retryFaceMax && string.IsNullOrWhiteSpace(photo) && !string.IsNullOrWhiteSpace(binding?.ExternalUserId))
+            return BadRequest(new { Result = "PhotoRequired", Errors = "Atualize a foto do morador ou use a captura facial no equipamento." });
+        if (credential.CredentialType == AccessCredentialTypeEnum.Face && !string.IsNullOrWhiteSpace(photo))
         {
             var limit = deviceDto.Type.IsInIntelbras() ? 100_000 : 1_000_000;
-            var imageValidation = FaceImageValidator.Validate(input.ImageBase64, limit);
+            var imageValidation = FaceImageValidator.Validate(photo, limit);
             if (!imageValidation.Success)
                 return BadRequest(new { Result = "InvalidImage", Errors = imageValidation.Error });
         }
         var operation = await ExecuteSafelyAsync(() => _accessControl.UpsertCredentialAsync(
-            _mapper.Map<AccessControlDevice>(deviceDto), BuildRequest(credential, credential.Resident, binding, input.ImageBase64)));
+            _mapper.Map<AccessControlDevice>(deviceDto), BuildRequest(credential, credential.Resident, binding, photo)));
 
         if (binding is null)
         {

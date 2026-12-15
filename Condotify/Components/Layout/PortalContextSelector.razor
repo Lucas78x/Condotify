@@ -5,7 +5,7 @@
 @inject CondotifyApiClient Api
 @inject NavigationManager Navigation
 
-<PortalContextMenu Licenses="_licenses" SelectedLicense="Context.License" Loading="_loading" Error="_error" Selected="ChangeAsync" />
+<PortalContextMenu Licenses="_licenses" SelectedLicense="Context.License" Loading="_loading" Error="@_error" Selected="ChangeAsync" />
 
 @code {
     private List<LicenseViewModel> _licenses = [];
@@ -45,7 +45,7 @@
         var path = new Uri(Navigation.Uri).AbsolutePath;
         if (selected is null) Navigation.NavigateTo("/");
         else if (path.Equals("/portaria", StringComparison.OrdinalIgnoreCase)) Navigation.NavigateTo(Context.Concierge);
-        else Navigation.NavigateTo(Context.Workspace("visao-geral"));
+        else Navigation.NavigateTo(LicenseRoutes.Workspace(selected));
         _loading = false;
     }
 

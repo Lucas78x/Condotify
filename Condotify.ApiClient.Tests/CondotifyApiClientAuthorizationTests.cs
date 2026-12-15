@@ -48,6 +48,42 @@ public class CondotifyApiClientAuthorizationTests
         Assert.Equal(1, session.UnauthorizedNotifications);
     }
 
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("{\"message\":42}")]
+    [InlineData("{\"errors\":[]}")]
+    public async Task UnexpectedErrorBody_PreservesForbiddenStatusAndPermissionMessage(string body)
+    {
+        var client = CreateClient(new CapturingHandler(body, HttpStatusCode.Forbidden), new StubSessionContextProvider(null));
+
+        var result = await client.GetLicensesAsync();
+
+        Assert.False(result.Success);
+        Assert.Equal(HttpStatusCode.Forbidden, result.StatusCode);
+        Assert.Contains("permissão", result.Error);
+    }
+
+    [Fact]
+    public async Task ReadingWrongPayloadShape_PreservesHttpStatus()
+    {
+        var client = CreateClient(new CapturingHandler("{}"), new StubSessionContextProvider(null));
+        var result = await client.GetLicensesAsync();
+        Assert.False(result.Success);
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.Contains("resposta", result.Error);
+    }
+
+    [Fact]
+    public async Task RenewalWithIncompatibleResponse_ReturnsFailureInsteadOfThrowing()
+    {
+        var client = CreateClient(new CapturingHandler("[]"), new StubSessionContextProvider(null));
+        var result = await client.RenewCredentialAsync(Guid.NewGuid(), Guid.NewGuid());
+        Assert.False(result.Success);
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.Contains("resposta", result.Error);
+    }
+
     private static CondotifyApiClient CreateClient(HttpMessageHandler handler, ISessionContextProvider sessionContext)
     {
         var httpClient = new HttpClient(handler);

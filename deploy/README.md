@@ -79,8 +79,12 @@ O script recusa arvore Git suja, baixa as imagens antes da janela de manutencao,
 confere o commit gravado em cada imagem e fixa os digests. Em seguida para novas
 escritas, cria e restaura um backup de verificacao, executa a migracao como tarefa
 unica e troca os containers. Falha de migracao ou health check restaura banco e
-imagens anteriores automaticamente. A API de producao nunca executa migracoes ao
-iniciar.
+imagens anteriores automaticamente. Se aparecer `rollback_status=restore_failed`,
+o script interrompe a recuperacao sem iniciar os containers anteriores. Confira o
+erro e o backup indicado e valide o banco antes de retomar as escritas.
+`rollback_status=restart_failed` indica que o Compose nao conseguiu subir a versao
+anterior. Confira o estado dos servicos com `docker compose ps`.
+A API de producao nunca executa migracoes ao iniciar.
 
 Configure `ci-gate` como status check obrigatorio na regra da branch de producao.
 Ele so aprova quando testes, Compose e as tres imagens terminam com sucesso.
