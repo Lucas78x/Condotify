@@ -154,6 +154,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose --profile ops config --quiet
+      - name: Check deployment and rollback with simulated services
+        run: python3 deploy/tests/test_deploy.py -v
 
   publish-images:
     name: publish-images

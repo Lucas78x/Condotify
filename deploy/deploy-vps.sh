@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
+# Only the parent shell owns rollback. Failed command substitutions propagate
+# through their assignment without running the ERR trap in a second process.
+set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REMOTE="${CONDOTIFY_DEPLOY_REMOTE:-origin}"
@@ -81,7 +83,11 @@ compose_target=(docker compose --env-file .env --env-file "$target_env")
 compose_previous=(docker compose --env-file .env --env-file "$previous_env")
 
 "${compose_target[@]}" config --quiet
-"${compose_target[@]}" pull api portal lpr-ocr
+"${compose_target[@]}" pull api portal lpr-ocr || {
+    status=$?
+    echo "Falha ao baixar imagens de $REGISTRY com tag sha-$TARGET_SHA. Verifique a publicacao no CI e o acesso ao registro. Servicos mantidos." >&2
+    exit "$status"
+}
 
 resolve_digest() {
     local image="$1"
@@ -146,9 +152,17 @@ rollback() {
     if [[ "$deployment_started" == true ]]; then
         echo 'Deploy falhou; iniciando rollback automatico.' >&2
         if [[ "$database_may_have_changed" == true && -n "$backup_path" ]]; then
-            CONDOTIFY_ALLOW_DATABASE_RESTORE=yes ./deploy/restore-postgres.sh "$backup_path"
+            if ! CONDOTIFY_ALLOW_DATABASE_RESTORE=yes ./deploy/restore-postgres.sh "$backup_path"; then
+                echo 'rollback_status=restore_failed' >&2
+                echo "Restauracao falhou. Verifique o banco e o backup $backup_path antes de reiniciar os servicos." >&2
+                exit "$original_status"
+            fi
         fi
-        "${compose_previous[@]}" up -d --no-build --remove-orphans
+        if ! "${compose_previous[@]}" up -d --no-build --remove-orphans; then
+            echo 'rollback_status=restart_failed' >&2
+            "${compose_previous[@]}" ps >&2
+            exit "$original_status"
+        fi
         if wait_for_health "${compose_previous[@]}"; then
             echo 'rollback_status=healthy' >&2
         else
