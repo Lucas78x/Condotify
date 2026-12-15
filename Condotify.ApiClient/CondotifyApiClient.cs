@@ -1954,7 +1954,15 @@ public sealed class CondotifyApiClient
             if (!response.IsSuccessStatusCode)
                 return ApiResult<T>.Fail(await ReadErrorAsync(response, "Nao foi possivel carregar os dados."), response.StatusCode);
 
-            var value = await response.Content.ReadFromJsonAsync<T>(GetJsonOptions, cancellationToken: cancellationToken);
+            T? value;
+            try
+            {
+                value = await response.Content.ReadFromJsonAsync<T>(GetJsonOptions, cancellationToken: cancellationToken);
+            }
+            catch (JsonException ex)
+            {
+                return InvalidResponse<T>(ex, response.StatusCode);
+            }
             return value is null
                 ? ApiResult<T>.Fail("A API retornou uma resposta vazia.", response.StatusCode)
                 : ApiResult<T>.Ok(value, response.StatusCode);
@@ -2053,11 +2061,24 @@ public sealed class CondotifyApiClient
 
         using (response.Document)
         {
-            var value = response.Document.RootElement.Deserialize<T>(GetJsonOptions);
-            return value is null
-                ? ApiResult<T>.Fail("Nao foi possivel interpretar a resposta da API.", response.StatusCode)
-                : ApiResult<T>.Ok(value, response.StatusCode);
+            try
+            {
+                var value = response.Document.RootElement.Deserialize<T>(GetJsonOptions);
+                return value is null
+                    ? ApiResult<T>.Fail("A API retornou uma resposta vazia.", response.StatusCode)
+                    : ApiResult<T>.Ok(value, response.StatusCode);
+            }
+            catch (JsonException ex)
+            {
+                return InvalidResponse<T>(ex, response.StatusCode);
+            }
         }
+    }
+
+    private ApiResult<T> InvalidResponse<T>(JsonException exception, System.Net.HttpStatusCode? status)
+    {
+        _logger.LogWarning(exception, "Resposta incompatível com {ResponseType} (HTTP {StatusCode})", typeof(T).Name, status);
+        return ApiResult<T>.Fail("Não foi possível interpretar a resposta da API.", status);
     }
 
     private async Task<ApiResult<bool>> DeleteAsync(string path, CancellationToken cancellationToken)
@@ -2182,10 +2203,16 @@ public sealed class CondotifyApiClient
         {
             using var document = JsonDocument.Parse(body);
             var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return ErrorFallback(response.StatusCode, fallback);
             if (root.TryGetProperty("errors", out var modelErrors) || root.TryGetProperty("Errors", out modelErrors))
-                return FormatErrors(modelErrors, fallback);
-            if (root.TryGetProperty("message", out var message) || root.TryGetProperty("Message", out message))
-                return message.GetString() ?? fallback;
+            {
+                var errors = FormatErrors(modelErrors, string.Empty);
+                if (!string.IsNullOrWhiteSpace(errors)) return errors;
+            }
+            if ((root.TryGetProperty("message", out var message) || root.TryGetProperty("Message", out message))
+                && message.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(message.GetString()))
+                return message.GetString()!;
             if (root.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String)
             {
                 var text = detail.GetString() ?? fallback;

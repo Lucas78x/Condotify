@@ -12,9 +12,12 @@
 {
     <div class="loading-state"><MudProgressCircular Indeterminate Color="Color.Primary" /></div>
 }
-else if (_license is null)
+else if (_license is null || _administration is null)
 {
-    <MudAlert Severity="Severity.Error" Variant="Variant.Outlined">@(_error ?? "Licença não encontrada.")</MudAlert>
+    <MudAlert Severity="Severity.Error" Variant="Variant.Outlined">
+        @(_error ?? "Licença não encontrada.")
+        <MudButton Color="Color.Primary" OnClick="LoadWorkspaceAsync">Tentar novamente</MudButton>
+    </MudAlert>
 }
 else
 {
@@ -220,9 +223,12 @@ else
         : Has(LicensePermission.ViewUsers) || Has(LicensePermission.ViewSettings) || Has(LicensePermission.ViewBackups) ? "administracao"
         : "sem-acesso";
 
-    protected override async Task OnParametersSetAsync()
+    protected override Task OnParametersSetAsync() =>
+        _administration is not null && string.Equals(_license?.UrlKey, LicenseUrlKey, StringComparison.OrdinalIgnoreCase)
+            ? Task.CompletedTask : LoadWorkspaceAsync();
+
+    private async Task LoadWorkspaceAsync()
     {
-        if (string.Equals(_license?.UrlKey, LicenseUrlKey, StringComparison.OrdinalIgnoreCase)) return;
         var requestedKey = LicenseUrlKey;
         _loading = true;
         _error = null;
@@ -237,6 +243,7 @@ else
         if (result.Success) _license = result.Value;
         else _error = result.Error;
         if (administration?.Success == true) _administration = administration.Value;
+        else if (_license is not null) _error = administration?.Error ?? "Não foi possível carregar as permissões.";
 
         if (_license is not null)
             Context.Select(new LicenseViewModel { Id = _license.Id.ToString(), Nome = _license.Name, UrlKey = _license.UrlKey, EnabledModules = _license.EnabledModules }, _administration);
