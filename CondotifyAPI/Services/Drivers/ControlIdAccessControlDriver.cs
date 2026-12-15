@@ -582,28 +582,44 @@ public class ControlIdAccessControlDriver : IAccessControlDriver
             if (string.IsNullOrWhiteSpace(request.ImageBase64))
                 return new CredentialOperationResult(false, userId, "face", "Usuario vinculado; a captura facial ainda esta pendente.");
 
+            // A failed photo must keep the user created above for a subsequent retry.
+            CredentialOperationResult Pending(string reason) =>
+                new(false, userId, request.ExternalCredentialId, reason);
+
+            var faceMax = device.Type == DeviceTypeEnum.IdFaceMax;
+            var timestamp = ToUnix(DateTime.UtcNow);
             var photoResult = await PostCommandDetailedAsync(address, session, "user_set_image_list.fcgi", new
             {
-                match = false,
+                match = faceMax,
                 user_images = new[]
                 {
                     new
                     {
                         user_id = numericUserId,
                         image = NormalizeBase64(request.ImageBase64),
-                        timestamp = ToUnix(DateTime.UtcNow)
+                        timestamp
                     }
                 }
-            }, allowEmpty: true);
+            }, allowEmpty: !faceMax);
 
             if (!photoResult.Success || photoResult.Json is null)
-                return CredentialOperationResult.Fail(
-                    $"A foto facial foi recusada pelo equipamento. {photoResult.ErrorMessage}".Trim());
+                return Pending("O equipamento não confirmou a foto. Confira a conexão e o cadastro no terminal.");
 
-            var enrollmentError = ReadFaceEnrollmentError(photoResult.Json.Value, numericUserId);
-            return enrollmentError is null
-                ? CredentialOperationResult.Ok(userId, "face", "Foto facial enviada ao equipamento.")
-                : CredentialOperationResult.Fail($"O equipamento nao cadastrou o template facial. {enrollmentError}");
+            var enrollmentError = ReadFaceEnrollmentError(photoResult.Json.Value, numericUserId, faceMax);
+            if (enrollmentError is not null)
+                return Pending($"Cadastro facial não confirmado. {enrollmentError}");
+
+            if (!faceMax)
+                return CredentialOperationResult.Ok(userId, "face", "Foto facial enviada ao equipamento.");
+
+            return await ConfirmImageAsync(address, session, numericUserId, timestamp) switch
+            {
+                ImageConfirmation.Stored => CredentialOperationResult.Ok(userId, "face",
+                    "Gravação da foto confirmada pelo iDFace Max."),
+                ImageConfirmation.PrivacyMode => CredentialOperationResult.Ok(userId, "face",
+                    "Cadastro facial confirmado pelo iDFace Max em modo de privacidade, sem retenção da foto."),
+                _ => Pending("O iDFace Max aceitou o envio, mas não confirmou a gravação da nova foto. Confira o cadastro no terminal.")
+            };
         }
 
         var objectName = CredentialObjectName(request.Type);
@@ -735,8 +751,8 @@ public class ControlIdAccessControlDriver : IAccessControlDriver
                 AccessEventName(eventCode),
                 eventCode == 7,
                 timestamp is > 0 ? AccessControlDeviceTimeZone.FromControlIdUnix(timestamp.Value) : DateTime.UtcNow,
-                userId?.ToString(),
-                Credential: credential,
+                eventCode == 3 ? null : userId?.ToString(),
+                Credential: eventCode == 3 ? null : credential,
                 Portal: GetInt64(item, "portal_id")?.ToString(),
                 Details: item.ToString());
         }).OrderByDescending(x => x.OccurredAt).Take(take).ToList();
@@ -1457,36 +1473,73 @@ public class ControlIdAccessControlDriver : IAccessControlDriver
         return error.ToString();
     }
 
-    private static string? ReadFaceEnrollmentError(JsonElement root, long userId)
+    private enum ImageConfirmation { Unknown, Stored, PrivacyMode }
+
+    private async Task<ImageConfirmation> ConfirmImageAsync(string address, string session, long userId, long timestamp)
     {
+        // Read only the enrollment metadata, never the photo or biometric template.
+        var response = await PostCommandDetailedAsync(address, session, "load_objects.fcgi", new
+        {
+            @object = ControlIdObjects.Users,
+            fields = new[] { "id", "image_timestamp" },
+            where = new { users = new { id = userId } }
+        }, allowEmpty: false);
+        if (!response.Success || response.Json is null) return ImageConfirmation.Unknown;
+        var users = ExtractObjectArray(response.Json.Value, ControlIdObjects.Users);
+        if (!users.HasValue) return ImageConfirmation.Unknown;
+        var user = users.Value.EnumerateArray().FirstOrDefault(x => GetInt64(x, "id") == userId);
+        if (user.ValueKind != JsonValueKind.Object) return ImageConfirmation.Unknown;
+        var stored = GetInt64(user, "image_timestamp");
+        if (stored == timestamp) return ImageConfirmation.Stored;
+        if (stored != 0) return ImageConfirmation.Unknown;
+
+        // Some terminals are configured to discard the image after generating the template.
+        var config = await PostCommandDetailedAsync(address, session, "get_configuration.fcgi",
+            new { general = new[] { "keep_user_image" } }, allowEmpty: false);
+        return config.Success && config.Json is { } root &&
+            TryGetPropertyIgnoreCase(root, "general", out var general) && GetString(general, "keep_user_image") == "0"
+            ? ImageConfirmation.PrivacyMode : ImageConfirmation.Unknown;
+    }
+
+    private static string? ReadFaceEnrollmentError(JsonElement root, long userId, bool requireIndividualResult)
+    {
+        if (TryGetPropertyIgnoreCase(root, "success", out var accepted) && accepted.ValueKind == JsonValueKind.False)
+            return "O equipamento recusou a foto.";
         if (!TryGetPropertyIgnoreCase(root, "results", out var results) ||
             results.ValueKind != JsonValueKind.Array)
         {
-            // Firmwares antigos podem responder vazio ou apenas success.
-            return HasApiError(root) ? ReadApiError(root) : null;
+            // Older terminals may omit individual results entirely.
+            return requireIndividualResult ? "O equipamento não retornou a confirmação individual da foto." : null;
         }
 
         var result = results.EnumerateArray()
             .FirstOrDefault(x => GetInt64(x, "user_id") == userId);
         if (result.ValueKind == JsonValueKind.Undefined)
-            return "O retorno nao incluiu o usuario enviado.";
-
-        if (TryGetPropertyIgnoreCase(result, "success", out var success) &&
-            success.ValueKind == JsonValueKind.True)
-            return null;
+            return "O retorno não incluiu o usuário enviado.";
 
         if (TryGetPropertyIgnoreCase(result, "errors", out var errors) &&
             errors.ValueKind == JsonValueKind.Array)
         {
             var messages = errors.EnumerateArray()
-                .Select(x => GetString(x, "message") ?? x.ToString())
+                .Select(x => GetInt64(x, "code") switch
+                {
+                    2 => "Rosto não detectado. Envie uma foto frontal e bem iluminada.",
+                    3 => "Rosto já cadastrado. Confira se existe outro cadastro para esta pessoa.",
+                    4 => "Centralize o rosto na foto.",
+                    5 => "Rosto distante. Aproxime-se da câmera.",
+                    6 => "Rosto muito próximo. Afaste-se da câmera.",
+                    7 => "Olhe de frente para a câmera, sem inclinar a cabeça.",
+                    8 => "Foto sem nitidez suficiente. Envie uma foto mais nítida.",
+                    var code => code.HasValue ? $"Foto recusada pelo equipamento (código {code})." : "Foto recusada pelo equipamento."
+                })
                 .Where(x => !string.IsNullOrWhiteSpace(x))
                 .ToArray();
             if (messages.Length > 0)
                 return string.Join(" | ", messages);
         }
 
-        return "Falha de cadastro facial sem detalhes.";
+        return TryGetPropertyIgnoreCase(result, "success", out var success) && success.ValueKind == JsonValueKind.True
+            ? null : "Falha de cadastro facial sem detalhes.";
     }
 
     private static string TrimErrorBody(string? body)
@@ -1595,6 +1648,8 @@ public class ControlIdAccessControlDriver : IAccessControlDriver
 
     private static string AccessEventName(long? code) => code switch
     {
+        2 => "Parâmetros de identificação inválidos",
+        3 => "Não identificado",
         6 => "Acesso negado",
         7 => "Acesso autorizado",
         10 => "Abertura pela API",
